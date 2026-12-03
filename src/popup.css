@@ -123,3 +123,9 @@ h1 {
 .foot svg { width: 16px; height: 16px; color: var(--green); }
 
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition-duration: .01s !important; } }
+
+/* Jam Tracks section */
+.section { width: 100%; margin: 18px 0 4px; padding-top: 16px; border-top: 1px solid rgba(127, 127, 127, .22); display: flex; flex-direction: column; align-items: center; }
+.section h2 { margin: 0 0 4px; font-size: 15px; font-weight: 800; letter-spacing: .2px; }
+.section .status { margin: 8px 0 12px; }
+.section .status[hidden] + .btn { margin-top: 10px; }

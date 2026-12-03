@@ -46,6 +46,8 @@ To update, unzip the new version over the old folder and click the reload button
 2. Click **Claim all free** next to the Buy V-Bucks button, or click the extension's icon in your browser toolbar and choose **Claim everything**.
 3. When it finishes, click **Done**. The page reloads and every item shows as owned.
 
+Jam Tracks are sold on their own page ([fortnite.com/item-shop/jam-tracks](https://www.fortnite.com/item-shop/jam-tracks)). To claim them, open the extension's popup and choose **Claim Jam Tracks**.
+
 Press **Esc** or **Stop** at any time to stop claiming.
 
 ## Safety

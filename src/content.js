@@ -64,6 +64,35 @@
     return { loggedIn: data.isLoggedIn !== false, offers: collectOffers(data) };
   }
 
+  // jam tracks live on their own page (/item-shop/jam-tracks) with a different shape:
+  // { title, artist, ownershipStatus, media.albumArtUrl, forSale: { offerId, pricing } }
+  async function loadJamTracks() {
+    const d = await getData('/item-shop/jam-tracks.data?_routes=root%2Croutes%2Fitem-shop.jam-tracks._index');
+    const data = d?.['routes/item-shop.jam-tracks._index']?.data;
+    if (!data || !Array.isArray(data.jamTracks)) throw new Error("Couldn't read the Jam Tracks shop");
+    return { loggedIn: d?.root?.data?.isLoggedIn !== false, offers: jamOffers(data.jamTracks) };
+  }
+
+  function jamOffers(tracks) {
+    const seen = new Set();
+    const out = [];
+    for (const t of tracks || []) {
+      const id = t?.forSale?.offerId;
+      if (!id || !t.forSale.pricing || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        offerId: id,
+        pricing: t.forSale.pricing,
+        ownershipStatus: t.ownershipStatus,
+        assetType: 'jamtrack',
+        title: t.artist ? `${t.title} - ${t.artist}` : t.title,
+        image: { sm: t.media?.albumArtUrl || '' },
+        color1: '#c7a6ff', color2: '#6a4cff',
+      });
+    }
+    return out;
+  }
+
   async function getCsrf() {
     const d = await getData('/item-shop/resources/csrf-token.data?_routes=routes%2Fitem-shop.resources.csrf-token');
     const t = d?.['routes/item-shop.resources.csrf-token']?.data?.csrfToken;
@@ -124,16 +153,18 @@
 
   const state = { running: false, stopped: false, remaining: null };
 
-  async function run() {
+  // kind: 'shop' (main item shop) or 'jam' (jam tracks page)
+  async function run(kind = 'shop') {
     if (state.running) return;
+    const jam = kind === 'jam';
     state.running = true; state.stopped = false;
     syncHero();
-    const ui = openModal();
+    const ui = openModal(jam);
     const t0 = performance.now();
-    const stats = { claimed: 0, viaBundle: 0, owned: 0, failed: [], granted: 0 };
+    const stats = { claimed: 0, viaBundle: 0, owned: 0, failed: [], granted: 0, jam };
     try {
-      ui.status('Reading the shop…');
-      const [shop, csrf0, startBal] = await Promise.all([loadShop(), getCsrf().catch((e) => e), getBalance()]);
+      ui.status(jam ? 'Reading the Jam Tracks…' : 'Reading the shop…');
+      const [shop, csrf0, startBal] = await Promise.all([jam ? loadJamTracks() : loadShop(), getCsrf().catch((e) => e), getBalance()]);
       if (!shop.loggedIn) { ui.notice('signin'); return; }
       if (!hasToken(shop.offers)) { ui.notice('notoken'); return; }
       if (csrf0 instanceof Error) throw csrf0;
@@ -143,7 +174,7 @@
       const targets = unowned.filter(isFree);
       const notCovered = unowned.filter((o) => !isFree(o));
 
-      if (!targets.length) { ui.done({ ...stats, notCovered, nothing: true, seconds: 0 }); state.remaining = 0; return; }
+      if (!targets.length) { ui.done({ ...stats, notCovered, nothing: true, seconds: 0 }); if (jam) jamFree = 0; else state.remaining = 0; return; }
       ui.build(targets);
 
       const count = () => ui.progress(stats.claimed + stats.viaBundle + stats.owned + stats.failed.length);
@@ -190,7 +221,8 @@
       }
 
       const endBal = await getBalance();
-      state.remaining = stats.failed.length + (targets.length - (stats.claimed + stats.viaBundle + stats.owned + stats.failed.length));
+      const leftover = stats.failed.length + (targets.length - (stats.claimed + stats.viaBundle + stats.owned + stats.failed.length));
+      if (jam) jamFree = leftover; else state.remaining = leftover;
       ui.done({
         ...stats, notCovered, stopped: state.stopped,
         seconds: (performance.now() - t0) / 1000,
@@ -203,6 +235,7 @@
       liveShop = null;
       syncHero();
       refreshLive();
+      refreshJam();
     }
   }
 
@@ -259,6 +292,19 @@
     finally { liveFetching = false; if (hero) hero.dataset.key = ''; updateHero(); }
   }
 
+  // free jam tracks still unowned, for the popup. null = unknown, '' block same as shop
+  let jamFree = null, jamBlock = '', jamFetching = false;
+  async function refreshJam() {
+    if (jamFetching || state.running) return;
+    jamFetching = true;
+    try {
+      const j = await loadJamTracks();
+      jamBlock = !j.loggedIn ? 'signin' : !hasToken(j.offers) ? 'notoken' : '';
+      jamFree = jamBlock ? null : j.offers.filter((o) => !owned(o) && isFree(o)).length;
+    } catch (_) { /* ignore */ }
+    finally { jamFetching = false; updateHero(); }
+  }
+
   // block is 'signin' or 'notoken' when there's nothing we can claim for this account
   function heroData() {
     const shop = liveShop || pageShop();
@@ -286,6 +332,8 @@
     d.ptUntil = tokenUntil();
     d.ptRunning = state.running ? '1' : '';
     d.ptBlock = block || '';
+    d.ptJamFree = jamFree == null ? '' : String(jamFree);
+    d.ptJamBlock = jamBlock;
   }
 
   function updateHero() {
@@ -351,13 +399,13 @@
 
   let root = null;
 
-  function openModal() {
+  function openModal(jam = false) {
     root?.remove();
     root = document.createElement('div');
     root.id = 'pt-root';
     root.innerHTML = `
       <div class="pt-scrim"></div>
-      <div class="pt-modal" role="dialog" aria-modal="true" aria-label="Claiming free items">
+      <div class="pt-modal" role="dialog" aria-modal="true" aria-label="${jam ? 'Claiming free Jam Tracks' : 'Claiming free items'}">
         <div class="pt-m-top">
           <span class="pt-blob b1"></span><span class="pt-blob b2"></span><span class="pt-blob b3"></span>
           <div class="pt-m-logo"><span class="pt-logo"></span></div>
@@ -444,12 +492,13 @@
         if (s.nothing) {
           $('.pt-m-count').hidden = true;
           title.textContent = 'Nothing left to claim';
-          ui.status('You already own every free item in today’s shop.');
+          ui.status(s.jam ? 'You already own every free Jam Track.' : 'You already own every free item in today’s shop.');
         } else {
           countTo($('.pt-n'), got, 300);
           title.textContent = s.stopped ? 'Stopped' : got ? 'All yours!' : 'Nothing claimed';
           ui.status(s.stopped
             ? `Got ${plural(got, 'item')} before stopping.`
+            : s.jam ? `${plural(s.claimed + s.owned, 'Jam Track')} added to your locker in ${secs}.`
             : `${plural(s.granted + s.viaBundle, 'cosmetic')} added to your locker in ${secs}.`);
         }
         const bal = s.balance && s.balance.start != null && s.balance.end != null
@@ -472,7 +521,7 @@
         const again = s.stopped || s.failed.length;
         foot.innerHTML = `${again ? '<button type="button" class="pt-btn pt-again">Try again</button>' : ''}
           <button type="button" class="pt-btn pt-primary pt-finish">Done</button>`;
-        foot.querySelector('.pt-again')?.addEventListener('click', () => { closeModal(); run(); });
+        foot.querySelector('.pt-again')?.addEventListener('click', () => { closeModal(); run(s.jam ? 'jam' : 'shop'); });
         foot.querySelector('.pt-finish').onclick = () => location.reload();
         foot.querySelector('.pt-finish').focus({ preventScroll: true });
         if (!s.stopped && got > 0) confetti(root.querySelector('.pt-confetti'), $('.pt-m-logo'));
@@ -488,7 +537,7 @@
         const foot = $('.pt-m-foot');
         foot.innerHTML = '<button type="button" class="pt-btn">Close</button><button type="button" class="pt-btn pt-primary">Try again</button>';
         foot.children[0].onclick = closeModal;
-        foot.children[1].onclick = () => { closeModal(); run(); };
+        foot.children[1].onclick = () => { closeModal(); run(jam ? 'jam' : 'shop'); };
         foot.children[1].focus({ preventScroll: true });
       },
       notice(kind) {
@@ -588,18 +637,21 @@
 
   // from the popup
   document.addEventListener('pt:claim', () => { if (!state.running) run(); });
+  document.addEventListener('pt:claimJam', () => { if (!state.running) run('jam'); });
 
   // popup opens the shop with ?ptclaim=1
   (async () => {
     const url = new URL(location.href);
     if (!url.searchParams.has('ptclaim')) return;
+    const kind = url.searchParams.get('ptclaim') === 'jam' ? 'jam' : 'shop';
     url.searchParams.delete('ptclaim');
     history.replaceState(history.state, '', url.pathname + url.search + url.hash);
     for (let i = 0; i < 40 && !window.__reactRouterDataRouter; i++) await sleep(250);
     await sleep(900);   // page needs a sec
-    if (!state.running) run();
+    if (!state.running) run(kind);
   })();
 
+  refreshJam();
   mountHero();
   setInterval(mountHero, 800);   // react keeps removing the button
 })();

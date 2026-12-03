@@ -24,13 +24,19 @@
       reply({
         ok: true,
         onShop: /^\/item-shop\/?$/.test(location.pathname),
+        onJam: /^\/item-shop\/jam-tracks\/?$/.test(location.pathname),
         free: d.ptFree ? Number(d.ptFree) : d.ptFree === '0' ? 0 : null,
         until: d.ptUntil || '',
         running: !!d.ptRunning,
         block: d.ptBlock || '',
+        jamFree: d.ptJamFree ? Number(d.ptJamFree) : null,
+        jamBlock: d.ptJamBlock || '',
       });
     } else if (msg?.type === 'pt:claim') {
       document.dispatchEvent(new CustomEvent('pt:claim'));
+      reply({ ok: true });
+    } else if (msg?.type === 'pt:claimJam') {
+      document.dispatchEvent(new CustomEvent('pt:claimJam'));
       reply({ ok: true });
     }
   });

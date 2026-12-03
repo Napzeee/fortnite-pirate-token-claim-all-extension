@@ -1,4 +1,5 @@
 const SHOP = 'https://www.fortnite.com/item-shop';
+const JAM = `${SHOP}/jam-tracks`;
 const $ = (s) => document.querySelector(s);
 const html = document.documentElement;
 
@@ -25,12 +26,12 @@ async function ask(tab, msg) {
   try { return await chrome.tabs.sendMessage(tab.id, msg); } catch (_) { return null; }
 }
 
-function showStatus(state, text, count) {
-  const s = $('#status');
+function showStatus(state, text, count, sel = '#status', btn = '#claim') {
+  const s = $(sel);
   s.dataset.state = state;
   s.hidden = state === 'idle';
   s.querySelector('.txt').textContent = text;
-  const b = $('#claim .badge');
+  const b = $(`${btn} .badge`);
   b.hidden = !(count > 0);
   b.textContent = count > 0 ? count : '';
 }
@@ -38,8 +39,13 @@ function showStatus(state, text, count) {
 async function refresh() {
   const tab = await findShopTab();
   const r = tab ? await ask(tab, { type: 'pt:status' }) : null;
-  if (r?.running) { showStatus('busy', 'Claiming right now…'); $('#claim').disabled = true; return; }
-  $('#claim').disabled = false;
+  if (r?.running) {
+    showStatus('busy', 'Claiming right now…');
+    showStatus('busy', 'Claiming right now…', 0, '#jamStatus', '#claimJam');
+    $('#claim').disabled = true; $('#claimJam').disabled = true; return;
+  }
+  $('#claim').disabled = false; $('#claimJam').disabled = false;
+  refreshJam(r, tab);
   if (r?.block === 'signin') showStatus('warn', 'Sign in on fortnite.com first');
   else if (r?.block === 'notoken') showStatus('warn', 'No Pirate Shop token on this account');
   else if (r && typeof r.free === 'number') {
@@ -52,6 +58,31 @@ async function refresh() {
     showStatus('idle', 'Open the Item Shop to see what’s free');
   }
 }
+
+function refreshJam(r, tab) {
+  const j = (state, text, count) => showStatus(state, text, count, '#jamStatus', '#claimJam');
+  if (r?.jamBlock === 'signin') j('warn', 'Sign in on fortnite.com first');
+  else if (r?.jamBlock === 'notoken') j('warn', 'Jam Tracks still cost V-Bucks on this account');
+  else if (r && typeof r.jamFree === 'number') {
+    if (r.jamFree > 0) j('ready', `${r.jamFree} free Jam Track${r.jamFree === 1 ? '' : 's'} waiting`, r.jamFree);
+    else j('done', 'Every Jam Track claimed ✓');
+  } else if (tab) j('idle', 'Checking Jam Tracks…');
+  else j('idle', 'Opens the Jam Tracks shop');
+}
+
+$('#claimJam').addEventListener('click', async () => {
+  $('#claimJam').disabled = true;
+  const tab = await findShopTab();
+  if (tab) {
+    const r = await ask(tab, { type: 'pt:claimJam' });
+    if (r?.ok) { await focus(tab); window.close(); return; }
+    await chrome.tabs.update(tab.id, { url: `${JAM}?ptclaim=jam`, active: true });
+    await chrome.windows.update(tab.windowId, { focused: true });
+  } else {
+    await chrome.tabs.create({ url: `${JAM}?ptclaim=jam` });
+  }
+  window.close();
+});
 
 $('#open').addEventListener('click', async () => {
   const tab = await findShopTab();
