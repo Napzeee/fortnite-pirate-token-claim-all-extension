@@ -57,12 +57,31 @@
     return [...offers.values()];
   }
 
-  async function loadShop() {
-    const d = await getData('/item-shop.data?_routes=routes%2Fitem-shop._index');
-    const data = d?.['routes/item-shop._index']?.data;
+  // the shop is split across two remix routes: the main page and the jam-tracks page
+  const SHOP_KINDS = [
+    { seg: '', route: 'routes/item-shop._index', key: 'routes/item-shop._index' },
+    { seg: '/jam-tracks', route: 'routes/item-shop.jam-tracks._index', key: 'routes/item-shop.jam-tracks._index' },
+  ];
+
+  async function loadShop(kind = SHOP_KINDS[0]) {
+    const d = await getData(`/item-shop${kind.seg}.data?_routes=${encodeURIComponent(kind.route)}`);
+    const data = d?.[kind.key]?.data;
     if (!data) throw new Error("Couldn't read the Item Shop");
     return { loggedIn: data.isLoggedIn !== false, offers: collectOffers(data) };
   }
+
+  async function loadAllShops() {
+    const parts = await Promise.all(SHOP_KINDS.map((k) => loadShop(k).catch((e) => ({ err: String(e) }))));
+    const good = parts.filter((p) => p && p.offers);
+    if (!good.length) throw new Error("Couldn't read the Item Shop");
+    const offers = new Map();
+    for (const p of good) for (const o of p.offers) if (!offers.has(o.offerId) && !isPlaceholder(o)) offers.set(o.offerId, o);
+    return { loggedIn: good.every((p) => p.loggedIn !== false), offers: [...offers.values()] };
+  }
+
+  // jam-tracks data contains dummy entries literally named "TBD" that can't be claimed;
+  // real songs also use sid_placeholder ids, so those must NOT be filtered
+  const isPlaceholder = (o) => /\btbd\b/i.test(JSON.stringify(o));
 
   async function getCsrf() {
     const d = await getData('/item-shop/resources/csrf-token.data?_routes=routes%2Fitem-shop.resources.csrf-token');
@@ -105,10 +124,12 @@
         return { result: 'claimed', granted: items.length };
       }
       const err = String(d?.error || `HTTP ${r?.status}`).replace(/^HttpError:\s*/, '');
+      if (/exceeding the limit|purchase limit/i.test(err)) return { result: 'owned' };   // already own the max quantity
+      if (/exceeding the limit|purchase limit/i.test(err)) return { result: 'owned' };   // already own the max quantity
       if (/already own/i.test(err)) return { result: 'owned' };
       if (/csrf/i.test(err) && attempt === 0) { csrf.value = await getCsrf(); continue; }
-      if (/throttl|too many|rate limit|timeout|temporar/i.test(err) || r?.status === 429 || r?.status >= 500) {
-        await sleep(1200 * (attempt + 1)); continue;
+      if (/locker|compose|throttl|too many|rate limit|timeout|temporar/i.test(err) || r?.status === 429 || r?.status >= 500) {
+        await sleep(2000 * (attempt + 1)); continue;
       }
       return { result: 'failed', why: err.slice(0, 140) };
     }
@@ -133,7 +154,7 @@
     const stats = { claimed: 0, viaBundle: 0, owned: 0, failed: [], granted: 0 };
     try {
       ui.status('Reading the shop…');
-      const [shop, csrf0, startBal] = await Promise.all([loadShop(), getCsrf().catch((e) => e), getBalance()]);
+      const [shop, csrf0, startBal] = await Promise.all([loadAllShops(), getCsrf().catch((e) => e), getBalance()]);
       if (!shop.loggedIn) { ui.notice('signin'); return; }
       if (!hasToken(shop.offers)) { ui.notice('notoken'); return; }
       if (csrf0 instanceof Error) throw csrf0;
@@ -169,7 +190,7 @@
         await pool(singles, work);
       } else if (!state.stopped && singles.length) {
         ui.status('Checking what the bundles gave you…');
-        const [shop2, midBal] = await Promise.all([loadShop(), getBalance()]);
+        const [shop2, midBal] = await Promise.all([loadAllShops(), getBalance()]);
         if (startBal != null && midBal != null && midBal < startBal) {
           throw new Error(`Safety stop: your V-Bucks went from ${startBal} to ${midBal}`);
         }
@@ -255,7 +276,7 @@
   async function refreshLive() {
     if (liveFetching) return;
     liveFetching = true;
-    try { liveShop = await loadShop(); state.remaining = null; } catch (_) { /* ignore */ }
+    try { liveShop = await loadAllShops(); state.remaining = null; } catch (_) { /* ignore */ }
     finally { liveFetching = false; if (hero) hero.dataset.key = ''; updateHero(); }
   }
 
