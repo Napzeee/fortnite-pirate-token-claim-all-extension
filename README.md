@@ -28,8 +28,12 @@ https://github.com/user-attachments/assets/5c0667a6-c0e3-4b4a-bf65-8775d96fb979
 
 ## Features
 - One click claims every free skin, emote, pickaxe, bundle and jam track in the shop.
+- Claims items on the jam-tracks page too by merging both shop routes (`item-shop` and `item-shop/jam-tracks`).
 - Bundles are claimed first, so items that come with a bundle are never claimed twice.
 - Only free items are claimed. V-Bucks are never spent.
+- "Already own the max quantity" server responses count as owned instead of failed.
+- Transient Locker Service errors ("Failed to compose cosmetic items") are retried automatically.
+- Dummy "TBD" placeholder offers in the jam-tracks data are skipped.
 - Shows how many free items you still don't own, right next to the Buy V-Bucks button.
 - Tells you if you're signed out or the account doesn't have the token.
 - Light and dark mode.
@@ -38,6 +42,15 @@ https://github.com/user-attachments/assets/5c0667a6-c0e3-4b4a-bf65-8775d96fb979
 1. Download the extension: **[pirate-token-claim-all-extension.zip](https://github.com/Napzeee/fortnite-pirate-token-claim-all-extension/releases/latest/download/pirate-token-claim-all-extension.zip)**, then unzip it (right-click > Extract All).
 2. Open `chrome://extensions` (or `edge://extensions`) and turn on **Developer mode** in the top right corner.
 3. Click **Load unpacked** and select the unzipped folder.
+
+To update, unzip the new version over the old folder and click the reload button on the extension card.
+
+## Install on Firefox
+The same `src` folder also works on Firefox (128 or newer), thanks to Firefox's support for MAIN-world manifest content scripts. The manifest includes the `browser_specific_settings.gecko` block with the add-on ID and data-collection declaration, which Chromium ignores.
+
+1. Build the package: `cd src && zip -r ../pirate-token-claim-all-firefox.xpi .`
+2. Install it permanently via [addons.mozilla.org](https://addons.mozilla.org/developers/) ("not listed, distribute yourself" gives you a signed file), or locally on Firefox Developer Edition / ESR with `xpinstall.signatures.required = false`.
+3. For a quick test in any Firefox: `about:debugging` > **Load Temporary Add-on...** > pick `src/manifest.json`. Temporary loads are removed on restart.
 
 To update, unzip the new version over the old folder and click the reload button on the extension card.
 
