@@ -39,10 +39,28 @@
     return h(0);
   }
 
-  async function getData(url) {
-    const r = await nativeFetch(url, { credentials: 'include' });
-    if (!r.ok) throw new Error(`Epic's site answered with an error (HTTP ${r.status})`);
-    return decodeTS(await r.text());
+  // epic's server sometimes never answers, so every fetch gets a timeout
+  async function fetchWithTimeout(url, opts = {}, ms = 15000) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), ms);
+    try { return await nativeFetch(url, { ...opts, signal: ac.signal }); }
+    finally { clearTimeout(timer); }
+  }
+
+  // retry reads a couple times before giving up
+  async function getData(url, tries = 3) {
+    let last;
+    for (let i = 0; i < tries; i++) {
+      try {
+        const r = await fetchWithTimeout(url, { credentials: 'include' });
+        if (!r.ok) throw new Error(`Epic's site answered with an error (HTTP ${r.status})`);
+        return decodeTS(await r.text());
+      } catch (e) {
+        last = e?.name === 'AbortError' ? new Error("Epic's site took too long to answer") : e;
+        if (i < tries - 1) await sleep(800 * (i + 1));
+      }
+    }
+    throw last;
   }
 
   function collectOffers(root) {
@@ -57,11 +75,36 @@
     return [...offers.values()];
   }
 
+  // main shop only has today's jam tracks, the full list is on /item-shop/jam-tracks
+  async function loadJamTracks() {
+    // hangs with ?_routes=, works fine without it
+    const d = await getData('/item-shop/jam-tracks.data');
+    const list = d?.['routes/item-shop.jam-tracks._index']?.data?.jamTracks;
+    if (!Array.isArray(list)) throw new Error("Couldn't read the Jam Tracks page");
+    return list.filter((j) => j?.forSale?.offerId && j.forSale.pricing).map((j) => ({
+      offerId: j.forSale.offerId,
+      pricing: j.forSale.pricing,
+      ownershipStatus: j.ownershipStatus,
+      assetType: 'jamtrack',
+      offerMainType: 'MainItemType',
+      title: j.artist ? `${j.title} - ${j.artist}` : j.title,
+      image: { sm: j.media?.albumArtUrl || '' },
+    }));
+  }
+
   async function loadShop() {
-    const d = await getData('/item-shop.data?_routes=routes%2Fitem-shop._index');
+    const [d, jams] = await Promise.all([
+      getData('/item-shop.data?_routes=routes%2Fitem-shop._index'),
+      loadJamTracks().catch(() => null),   // if this fails just use the main shop
+    ]);
     const data = d?.['routes/item-shop._index']?.data;
     if (!data) throw new Error("Couldn't read the Item Shop");
-    return { loggedIn: data.isLoggedIn !== false, offers: collectOffers(data) };
+    const main = collectOffers(data);
+    // only check the token on the main shop
+    const tokenOn = hasToken(main);
+    const offers = new Map(main.map((o) => [o.offerId, o]));
+    for (const j of jams || []) if (!offers.has(j.offerId)) offers.set(j.offerId, j);
+    return { loggedIn: data.isLoggedIn !== false, offers: [...offers.values()], tokenOn, jamsLoaded: !!jams };
   }
 
   async function getCsrf() {
@@ -93,13 +136,13 @@
     for (let attempt = 0; attempt < 4; attempt++) {
       let r, d = null;
       try {
-        r = await nativeFetch('/item-shop/purchase.data', {
+        r = await fetchWithTimeout('/item-shop/purchase.data', {
           method: 'POST',
           credentials: 'include',
           body: new URLSearchParams({ csrfToken: csrf.value, offerId: offer.offerId, expectedTotalPrice: '0' }),
-        });
+        }, 30000);
         d = decodeTS(await r.text())?.data;
-      } catch (e) { d = { success: false, error: String(e) }; }
+      } catch (e) { d = { success: false, error: e?.name === 'AbortError' ? 'timeout' : String(e) }; }
       if (d?.success) {
         const items = (d.data?.notifications || []).flatMap((n) => n.lootResult?.items || []);
         return { result: 'claimed', granted: items.length };
@@ -107,7 +150,8 @@
       const err = String(d?.error || `HTTP ${r?.status}`).replace(/^HttpError:\s*/, '');
       if (/already own/i.test(err)) return { result: 'owned' };
       if (/csrf/i.test(err) && attempt === 0) { csrf.value = await getCsrf(); continue; }
-      if (/throttl|too many|rate limit|timeout|temporar/i.test(err) || r?.status === 429 || r?.status >= 500) {
+      // fine to retry, if it already went through epic says already own
+      if (/throttl|too many|rate limit|timeout|temporar|network|failed to fetch/i.test(err) || r?.status === 429 || r?.status >= 500) {
         await sleep(1200 * (attempt + 1)); continue;
       }
       return { result: 'failed', why: err.slice(0, 140) };
@@ -135,7 +179,7 @@
       ui.status('Reading the shop…');
       const [shop, csrf0, startBal] = await Promise.all([loadShop(), getCsrf().catch((e) => e), getBalance()]);
       if (!shop.loggedIn) { ui.notice('signin'); return; }
-      if (!hasToken(shop.offers)) { ui.notice('notoken'); return; }
+      if (!shop.tokenOn) { ui.notice('notoken'); return; }
       if (csrf0 instanceof Error) throw csrf0;
       const csrf = { value: csrf0 };
 
@@ -143,7 +187,7 @@
       const targets = unowned.filter(isFree);
       const notCovered = unowned.filter((o) => !isFree(o));
 
-      if (!targets.length) { ui.done({ ...stats, notCovered, nothing: true, seconds: 0 }); state.remaining = 0; return; }
+      if (!targets.length) { ui.done({ ...stats, notCovered, nothing: true, seconds: 0, jamsLoaded: shop.jamsLoaded }); state.remaining = 0; return; }
       ui.build(targets);
 
       const count = () => ui.progress(stats.claimed + stats.viaBundle + stats.owned + stats.failed.length);
@@ -152,7 +196,7 @@
         const r = await claim(o, csrf);
         if (r.result === 'claimed') { stats.claimed++; stats.granted += r.granted; ui.toast(o); }
         else if (r.result === 'owned') stats.owned++;
-        else stats.failed.push({ title: o.title, why: r.why });
+        else stats.failed.push({ offerId: o.offerId, title: o.title, why: r.why });
         ui.tile(o.offerId, r.result, r.why);
         count();
       };
@@ -178,7 +222,7 @@
         for (const o of singles) {
           const f = fresh.get(o.offerId);
           if (f && owned(f)) { stats.viaBundle++; ui.tile(o.offerId, 'bundle'); }
-          else if (f && !isFree(f)) { stats.failed.push({ title: o.title, why: 'no longer free' }); ui.tile(o.offerId, 'failed', 'no longer free'); }
+          else if (f && !isFree(f)) { stats.failed.push({ offerId: o.offerId, title: o.title, why: 'no longer free' }); ui.tile(o.offerId, 'failed', 'no longer free'); }
           else left.push(o);
         }
         count();
@@ -189,10 +233,25 @@
         }
       }
 
+      // epic sometimes errors but still gives you the item, so check again
+      if (stats.failed.length) {
+        ui.status('Double checking the skipped ones…');
+        try {
+          const shop3 = await loadShop();
+          const fresh = new Map(shop3.offers.map((o) => [o.offerId, o]));
+          stats.failed = stats.failed.filter((f) => {
+            if (!owned(fresh.get(f.offerId) || {})) return true;
+            stats.claimed++; ui.tile(f.offerId, 'claimed');
+            return false;
+          });
+          count();
+        } catch (_) { /* keep them as skipped */ }
+      }
+
       const endBal = await getBalance();
       state.remaining = stats.failed.length + (targets.length - (stats.claimed + stats.viaBundle + stats.owned + stats.failed.length));
       ui.done({
-        ...stats, notCovered, stopped: state.stopped,
+        ...stats, notCovered, stopped: state.stopped, jamsLoaded: shop.jamsLoaded,
         seconds: (performance.now() - t0) / 1000,
         balance: { start: startBal, end: endBal },
       });
@@ -225,9 +284,11 @@
   }
 
   function tokenUntil() {
-    const el = [...document.querySelectorAll('button, span')].find((e) => e.children.length < 3 && /^Active until/i.test((e.textContent || '').trim()));
+    // english and spanish
+    const re = /^(?:Active until|Activ[oa] hasta(?: el)?)\s+(.+)$/i;
+    const el = [...document.querySelectorAll('button, span')].find((e) => e.children.length < 3 && re.test((e.textContent || '').trim()));
     if (!el) return '';
-    const m = el.textContent.trim().match(/^Active until\s+([A-Za-z]+\s+\d+)/i);
+    const m = el.textContent.trim().match(re);
     return m ? m[1] : '';
   }
 
@@ -264,7 +325,7 @@
     const shop = liveShop || pageShop();
     if (!shop) return { n: state.remaining, block: '' };
     if (!shop.loggedIn) return { n: null, block: 'signin' };
-    if (!hasToken(shop.offers)) return { n: null, block: 'notoken' };
+    if (!(shop.tokenOn ?? hasToken(shop.offers))) return { n: null, block: 'notoken' };
     const free = shop.offers.filter((o) => !owned(o) && isFree(o)).length;
     return { n: state.remaining != null ? Math.min(state.remaining, free) : free, block: '' };
   }
@@ -316,10 +377,12 @@
 
   function mountHero() {
     if (!SHOP_RE.test(location.pathname)) { hero?.remove(); setFab(false); return; }
-    const h1 = [...document.querySelectorAll('h1')].find((h) => /item\s*shop/i.test(h.textContent || ''));
+    // title depends on the site language
+    const h1 = [...document.querySelectorAll('h1')].find((h) => /item\s*shop|tienda\s*de\s*objetos|tienda/i.test(h.textContent || ''))
+      || document.querySelector('main h1, h1');
     const row = h1?.parentElement;
-    if (!row) return;
-    const buy = [...row.children].find((c) => c !== h1 && c.id !== 'pt-hero' && /v-bucks/i.test(c.textContent || ''));
+    if (!row) { setFab(true); return; }   // no title, just show the fab
+    const buy = [...row.children].find((c) => c !== h1 && c.id !== 'pt-hero' && /v-bucks|monedas\s*v|pavos/i.test(c.textContent || ''));
     if (!hero) {
       hero = buildHero(buy);
       io = new IntersectionObserver(([e]) => setFab(!e.isIntersecting && e.boundingClientRect.top < 0), { threshold: 0 });
@@ -411,7 +474,7 @@
       tile(id, status, why) {
         const t = tiles.get(id);
         if (!t) return;
-        t.classList.remove('s-working');
+        t.classList.remove('s-working', 's-failed');
         const s = status === 'owned' ? 'bundle' : status;
         t.classList.add('s-' + s);
         const badge = t.querySelector('.pt-badge');
@@ -461,6 +524,7 @@
           stat('pt-c-claimed', s.claimed, s.claimed === 1 ? 'claim' : 'claims'),
           stat('pt-c-bundle', s.viaBundle + s.owned, 'came with bundles'),
           stat('pt-c-failed', s.failed.length, 'skipped'),
+          s.jamsLoaded === false ? `<span class="pt-chip pt-chip-bad">${ICON.bang} Jam Tracks page didn’t load, only today’s songs were checked</span>` : '',
         ].join('');
         const failed = s.failed.length
           ? `<details class="pt-more"><summary>Why ${s.failed.length === 1 ? 'one was' : `${s.failed.length} were`} skipped</summary><ul>${s.failed.map((f) => `<li><b>${esc(f.title)}</b><span>${esc(f.why)}</span></li>`).join('')}</ul></details>` : '';
