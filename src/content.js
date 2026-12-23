@@ -39,8 +39,8 @@
     return h(0);
   }
 
-  async function getData(url) {
-    const r = await nativeFetch(url, { credentials: 'include' });
+  async function getData(url, timeout) {
+    const r = await nativeFetch(url, { credentials: 'include', signal: timeout ? AbortSignal.timeout(timeout) : undefined });
     if (!r.ok) throw new Error(`Epic's site answered with an error (HTTP ${r.status})`);
     return decodeTS(await r.text());
   }
@@ -57,11 +57,43 @@
     return [...offers.values()];
   }
 
+  // the main shop only lists a few jam tracks, the full list has its own page.
+  // offerId and pricing sit under forSale there
+  async function loadJamTracks() {
+    const route = 'routes/item-shop.jam-tracks._index';
+    // epic sometimes never answers one of these, so time out and try the other
+    for (const query of ['', `?_routes=${encodeURIComponent(route)}`]) {
+      try {
+        const d = await getData(`/item-shop/jam-tracks.data${query}`, 15000);
+        const tracks = d?.[route]?.data?.jamTracks;
+        if (!Array.isArray(tracks)) continue;
+        return tracks
+          .filter((t) => t?.forSale?.offerId && t.forSale.pricing && !/^tbd$/i.test(t.title || ''))   // tbd = placeholder
+          .map((t) => ({
+            offerId: t.forSale.offerId,
+            pricing: t.forSale.pricing,
+            ownershipStatus: t.ownershipStatus,
+            assetType: 'jamtrack',
+            title: t.artist ? `${t.title} - ${t.artist}` : t.title,
+            image: { sm: t.media?.albumArtUrl || '' },
+          }));
+      } catch (_) { /* try the next one */ }
+    }
+    return null;
+  }
+
   async function loadShop() {
-    const d = await getData('/item-shop.data?_routes=routes%2Fitem-shop._index');
+    const [d, jams] = await Promise.all([
+      getData('/item-shop.data?_routes=routes%2Fitem-shop._index'),
+      loadJamTracks(),
+    ]);
     const data = d?.['routes/item-shop._index']?.data;
     if (!data) throw new Error("Couldn't read the Item Shop");
-    return { loggedIn: data.isLoggedIn !== false, offers: collectOffers(data) };
+    const main = collectOffers(data);
+    const all = new Map(main.map((o) => [o.offerId, o]));
+    for (const j of jams || []) if (!all.has(j.offerId)) all.set(j.offerId, j);
+    // token check only looks at the main shop so the jam tracks can't skew it
+    return { loggedIn: data.isLoggedIn !== false, token: hasToken(main), offers: [...all.values()], jamsMissing: !jams };
   }
 
   async function getCsrf() {
@@ -135,7 +167,8 @@
       ui.status('Reading the shop…');
       const [shop, csrf0, startBal] = await Promise.all([loadShop(), getCsrf().catch((e) => e), getBalance()]);
       if (!shop.loggedIn) { ui.notice('signin'); return; }
-      if (!hasToken(shop.offers)) { ui.notice('notoken'); return; }
+      if (!shop.token) { ui.notice('notoken'); return; }
+      stats.jamsMissing = shop.jamsMissing;
       if (csrf0 instanceof Error) throw csrf0;
       const csrf = { value: csrf0 };
 
@@ -220,7 +253,9 @@
   function pageShop() {
     try {
       const d = window.__reactRouterDataRouter?.state?.loaderData?.['routes/item-shop._index'];
-      return d ? { loggedIn: d.isLoggedIn !== false, offers: collectOffers(d) } : null;
+      if (!d) return null;
+      const offers = collectOffers(d);
+      return { loggedIn: d.isLoggedIn !== false, token: hasToken(offers), offers };
     } catch (_) { return null; }
   }
 
@@ -264,7 +299,7 @@
     const shop = liveShop || pageShop();
     if (!shop) return { n: state.remaining, block: '' };
     if (!shop.loggedIn) return { n: null, block: 'signin' };
-    if (!hasToken(shop.offers)) return { n: null, block: 'notoken' };
+    if (!shop.token) return { n: null, block: 'notoken' };
     const free = shop.offers.filter((o) => !owned(o) && isFree(o)).length;
     return { n: state.remaining != null ? Math.min(state.remaining, free) : free, block: '' };
   }
@@ -467,9 +502,10 @@
         const nc = s.notCovered?.length
           ? `<details class="pt-more"><summary>${plural(s.notCovered.length, 'item')} the token doesn’t cover</summary><ul>${s.notCovered.map((o) =>
               `<li><b>${esc(o.title)}</b><span>${o.pricing?.currencyType === 'RealMoney' ? 'real-money pack' : `${(o.pricing?.finalPrice ?? 0).toLocaleString()} V-Bucks`}</span></li>`).join('')}</ul></details>` : '';
-        $('.pt-summary').innerHTML = `<div class="pt-chips">${bal}${chips}</div>${failed}${nc}`;
+        const jamNote = s.jamsMissing ? `<span class="pt-chip pt-chip-bad">${ICON.bang} Couldn’t load the full Jam Tracks list</span>` : '';
+        $('.pt-summary').innerHTML = `<div class="pt-chips">${bal}${chips}${jamNote}</div>${failed}${nc}`;
         const foot = $('.pt-m-foot');
-        const again = s.stopped || s.failed.length;
+        const again = s.stopped || s.failed.length || s.jamsMissing;
         foot.innerHTML = `${again ? '<button type="button" class="pt-btn pt-again">Try again</button>' : ''}
           <button type="button" class="pt-btn pt-primary pt-finish">Done</button>`;
         foot.querySelector('.pt-again')?.addEventListener('click', () => { closeModal(); run(); });
